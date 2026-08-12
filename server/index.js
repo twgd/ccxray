@@ -517,57 +517,19 @@ server.on('upgrade', (req, socket, head) => {
 
 
 // ── Spawn agent CLI with proxy routing ──
-function isStatuslineInstalled(claudeHome) {
-  try {
-    const raw = fs.readFileSync(path.join(claudeHome, 'settings.json'), 'utf8');
-    return (JSON.parse(raw).statusLine?.command || '').includes('claude-adapter');
-  } catch { return false; }
-}
-
-function installStatusline(claudeHome) {
-  const settingsPath = path.join(claudeHome, 'settings.json');
-  const adapterCmd = `node ${path.join(__dirname, 'adapters/claude-adapter.js')}`;
-
-  let settings = {};
-  try { settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); } catch {}
-
-  const existing = settings.statusLine?.command || '';
-  if (existing.includes('claude-adapter')) return { status: 'already' };
-
-  if (!settings.statusLine) settings.statusLine = {};
-  settings.statusLine.command = adapterCmd;
-  if (existing) settings.statusLine._ccxrayDelegate = existing;
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
-  return { status: 'installed', delegated: existing || null };
-}
-
-function uninstallStatusline(claudeHome) {
-  const settingsPath = path.join(claudeHome, 'settings.json');
-  let settings = {};
-  try { settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); } catch { return { status: 'not_installed' }; }
-
-  const cmd = settings.statusLine?.command || '';
-  if (!cmd.includes('claude-adapter')) return { status: 'not_installed' };
-
-  const delegate = settings.statusLine._ccxrayDelegate;
-  if (delegate) {
-    settings.statusLine.command = delegate;
-    delete settings.statusLine._ccxrayDelegate;
-  } else {
-    // ponytail: legacy fallback for old --delegate "cmd" format installs
-    const legacyMatch = cmd.match(/--delegate "(.+)"/);
-    if (legacyMatch) settings.statusLine.command = legacyMatch[1];
-    else delete settings.statusLine;
-  }
-  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
-  return { status: 'removed' };
-}
+const { isStatuslineInstalled, needsMigration, installStatusline, uninstallStatusline } = require('./statusline-install');
 
 function promptClaudeStatusline() {
   const claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
   const ccxrayHome = resolveCcxrayHome();
 
-  if (isStatuslineInstalled(claudeHome)) return;
+  if (isStatuslineInstalled(claudeHome)) {
+    // Already opted in, but on an older install format (delegate still in
+    // Claude's settings.json) or a stale adapter path. Repair it silently —
+    // re-asking a question the user already answered would be noise.
+    if (needsMigration(claudeHome)) installStatusline(claudeHome);
+    return;
+  }
 
   const declinedPath = path.join(ccxrayHome, '.statusline-declined');
   const hintShownPath = path.join(ccxrayHome, '.statusline-hint-shown');
@@ -580,7 +542,7 @@ function promptClaudeStatusline() {
         rl.close();
         if (answer.trim().toLowerCase() === 'y') {
           const result = installStatusline(claudeHome);
-          if (result.status === 'installed') _origLog('\x1b[32m✓ Done. Rate limits will appear on the Usage page after restarting this session.\x1b[0m');
+          if (result.status === 'installed' || result.status === 'migrated') _origLog('\x1b[32m✓ Done. Rate limits will appear on the Usage page after restarting this session.\x1b[0m');
         } else {
           fs.mkdirSync(ccxrayHome, { recursive: true });
           fs.writeFileSync(declinedPath, '');
@@ -810,6 +772,19 @@ if (process.argv[2] === 'setup-statusline') {
       process.exit(0);
     }
 
+    // Repair installs from older ccxray versions before anything else. They
+    // already read as "installed", so neither the picker nor the non-TTY
+    // filter below would ever touch them — without this pass, a v2.x user
+    // upgrading would keep their delegate in Claude's settings.json forever.
+    let migrated = 0;
+    for (const f of found) {
+      if (!f.installed || !needsMigration(f.path)) continue;
+      if (installStatusline(f.path).status === 'migrated') {
+        migrated++;
+        console.log(`\x1b[32m✓ ${f.label}: updated to the current format.\x1b[0m`);
+      }
+    }
+
     let toInstall, toRemove = [];
     if (found.length === 1 && !found[0].installed) {
       toInstall = [found[0].path];
@@ -824,7 +799,7 @@ if (process.argv[2] === 'setup-statusline') {
     for (const h of toInstall) {
       const label = path.basename(h);
       const result = installStatusline(h);
-      if (result.status === 'installed') {
+      if (result.status === 'installed' || result.status === 'migrated') {
         changed++;
         console.log(`\x1b[32m✓ ${label}: installed.\x1b[0m`);
         if (result.delegated) console.log(`\x1b[90m  (existing statusline delegated: ${result.delegated})\x1b[0m`);
@@ -838,8 +813,8 @@ if (process.argv[2] === 'setup-statusline') {
         console.log(`\x1b[33m✗ ${label}: removed.\x1b[0m`);
       }
     }
-    if (!changed && !toInstall.length && !toRemove.length) console.log('No changes.');
-    if (changed) console.log('\x1b[90mRestart Claude Code sessions to activate.\x1b[0m');
+    if (!changed && !migrated && !toInstall.length && !toRemove.length) console.log('No changes.');
+    if (changed || migrated) console.log('\x1b[90mRestart Claude Code sessions to activate.\x1b[0m');
     process.exit(0);
   })();
   return;
