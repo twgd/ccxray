@@ -526,7 +526,7 @@ function isStatuslineInstalled(claudeHome) {
 
 function installStatusline(claudeHome) {
   const settingsPath = path.join(claudeHome, 'settings.json');
-  const adapterCmd = `node ${path.join(__dirname, 'adapters/claude-adapter.js')}`;
+  const baseAdapterCmd = `node ${path.join(__dirname, 'adapters/claude-adapter.js')}`;
 
   let settings = {};
   try { settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); } catch {}
@@ -535,8 +535,14 @@ function installStatusline(claudeHome) {
   if (existing.includes('claude-adapter')) return { status: 'already' };
 
   if (!settings.statusLine) settings.statusLine = {};
-  settings.statusLine.command = adapterCmd;
-  if (existing) settings.statusLine._ccxrayDelegate = existing;
+  // Encode the delegate inside the officially-recognized `command` string
+  // rather than a custom sibling key: Claude Code owns settings.json and may
+  // re-serialize it through its own schema at any time (e.g. on unrelated
+  // setting changes), silently dropping keys it doesn't recognize.
+  settings.statusLine.command = existing
+    ? `${baseAdapterCmd} --delegate ${JSON.stringify(existing)}`
+    : baseAdapterCmd;
+  delete settings.statusLine._ccxrayDelegate;
   fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
   return { status: 'installed', delegated: existing || null };
 }
@@ -549,16 +555,17 @@ function uninstallStatusline(claudeHome) {
   const cmd = settings.statusLine?.command || '';
   if (!cmd.includes('claude-adapter')) return { status: 'not_installed' };
 
-  const delegate = settings.statusLine._ccxrayDelegate;
-  if (delegate) {
-    settings.statusLine.command = delegate;
-    delete settings.statusLine._ccxrayDelegate;
+  const delegateMatch = cmd.match(/--delegate\s+"((?:[^"\\]|\\.)*)"/);
+  if (delegateMatch) {
+    settings.statusLine.command = JSON.parse(`"${delegateMatch[1]}"`);
+  } else if (settings.statusLine._ccxrayDelegate) {
+    // Back-compat: installs made before the --delegate flag was used may
+    // still carry the old custom field.
+    settings.statusLine.command = settings.statusLine._ccxrayDelegate;
   } else {
-    // ponytail: legacy fallback for old --delegate "cmd" format installs
-    const legacyMatch = cmd.match(/--delegate "(.+)"/);
-    if (legacyMatch) settings.statusLine.command = legacyMatch[1];
-    else delete settings.statusLine;
+    delete settings.statusLine;
   }
+  if (settings.statusLine) delete settings.statusLine._ccxrayDelegate;
   fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
   return { status: 'removed' };
 }
